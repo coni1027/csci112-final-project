@@ -1,10 +1,9 @@
 """Backend query functions for the FMCG Product Distribution System.
 
-The aggregation pipelines follow Milestone 2 access patterns. Fixes needed to
-make the submitted examples executable against the group's seed schema are noted
-in BACKEND_README.md. No Streamlit/UI code is included.
+The aggregation pipelines follow Milestone 2 access patterns.
 """
 from datetime import datetime, timedelta
+from uuid import uuid4
 from .database import db, client
 
 
@@ -28,17 +27,13 @@ def view_available_products():
 
 
 # 2. Check order availability at the seller's assigned warehouse
-def check_order_availability(seller_id):
+def check_order_availability(seller_id, order_id=None):
     pipeline = [
-        {"$match": {"sellerId": seller_id}},
+        {"$match": {"sellerId": seller_id, **({"_id": order_id} if order_id is not None else {})}},
         {"$unwind": "$items"},
-        {"$lookup": {"from": "sellers", "localField": "sellerId", "foreignField": "_id", "as": "sellerDetails"}},
-        {"$unwind": "$sellerDetails"},
-        {"$lookup": {"from": "warehouses", "localField": "sellerDetails.assignedWarehouseId", "foreignField": "_id", "as": "warehouseDetails"}},
-        {"$unwind": "$warehouseDetails"},
         {"$lookup": {"from": "products", "localField": "items.productId", "foreignField": "_id", "as": "productDetails"}},
         {"$unwind": "$productDetails"},
-        {"$lookup": {"from": "warehouseInventory", "let": {"warehouseId": "$warehouseDetails._id", "productId": "$items.productId"}, "pipeline": [{"$match": {"$expr": {"$and": [{"$eq": ["$warehouseId", "$$warehouseId"]}, {"$eq": ["$productId", "$$productId"]}]}}}], "as": "inventoryDetails"}},
+        {"$lookup": {"from": "warehouseInventory", "let": {"warehouseId": "$assignedWarehouseId", "productId": "$items.productId"}, "pipeline": [{"$match": {"$expr": {"$and": [{"$eq": ["$warehouseId", "$$warehouseId"]}, {"$eq": ["$productId", "$$productId"]}]}}}], "as": "inventoryDetails"}},
         {"$unwind": {"path": "$inventoryDetails", "preserveNullAndEmptyArrays": True}},
         {"$project": {"_id": 0, "orderId": "$_id", "productId": "$items.productId", "productName": "$productDetails.name", "requestedQty": "$items.requestedQty", "fulfilledAtAssignedWarehouse": {"$gte": [{"$subtract": [{"$ifNull": ["$inventoryDetails.quantityTotal", 0]}, {"$ifNull": ["$inventoryDetails.quantityAllocatedForOrders", 0]}]}, "$items.requestedQty"]}}}
     ]
@@ -101,7 +96,7 @@ def approved_orders_awaiting_warehouse(warehouse_id):
     pipeline = [
         {"$match": {"status": "approved", "fulfillmentStatus": {"$ne": "fulfilled"}}},
         {"$unwind": "$warehouseAllocations"},
-        {"$match": {"warehouseAllocations.warehouseId": warehouse_id, "warehouseAllocations.status": {"$ne": "delivered"}}},
+        {"$match": {"warehouseAllocations.warehouseId": warehouse_id, "warehouseAllocations.status": {"$in": ["allocated", "scheduled", "in transit"]}}},
         {"$project": {"_id": 0, "orderId": "$_id", "sellerId": 1, "orderDate": 1, "fulfillmentStatus": 1, "allocation": "$warehouseAllocations"}}
     ]
     return _list("orders", pipeline)
@@ -136,9 +131,16 @@ def alternative_warehouses(product_id, assigned_warehouse_id):
 
 # 9. Allocate stock and update inventory/order atomically (Atlas replica set required)
 def allocate_stock(order_id, product_id, warehouse_id, quantity):
-    if quantity <= 0:
+    if type(quantity) is not int or quantity <= 0:
         raise ValueError("quantity must be greater than zero")
     def operation(session):
+        order = db.orders.find_one({"_id": order_id, "status": "approved", "workflowVersion": 1}, session=session)
+        if not order:
+            raise ValueError("Use an order approved through the updated interface; historical orders require reconciliation.")
+        if warehouse_id != order["assignedWarehouseId"]:
+            assigned = db.warehouseInventory.find_one({"warehouseId": order["assignedWarehouseId"], "productId": product_id}, session=session)
+            if assigned and assigned["quantityTotal"] > assigned["quantityAllocatedForOrders"]:
+                raise ValueError("Allocate available stock from the assigned warehouse first.")
         inventory_result = db.warehouseInventory.update_one(
             {"productId": product_id, "warehouseId": warehouse_id,
              "$expr": {"$gte": [{"$subtract": ["$quantityTotal", "$quantityAllocatedForOrders"]}, quantity]}},
@@ -149,7 +151,7 @@ def allocate_stock(order_id, product_id, warehouse_id, quantity):
             {"_id": order_id, "status": "approved",
              "items": {"$elemMatch": {"productId": product_id, "unfulfilledQty": {"$gte": quantity}}}},
             {"$inc": {"items.$.allocatedQty": quantity, "items.$.unfulfilledQty": -quantity},
-             "$push": {"warehouseAllocations": {"productId": product_id, "warehouseId": warehouse_id, "quantity": quantity, "status": "allocated"}}}, session=session)
+             "$push": {"warehouseAllocations": {"productId": product_id, "warehouseId": warehouse_id, "quantity": quantity, "status": "allocated", "allocationId": uuid4().hex}}}, session=session)
         if order_result.modified_count != 1:
             raise ValueError("Order/product is not approved or does not have enough unfulfilled quantity.")
         return True
@@ -192,7 +194,7 @@ def review_restock_request(order_id):
             {"$match": {"$expr": {"$eq": ["$items.productId", "$$productId"]}}}, {"$sort": {"submittedAt": -1}}, {"$limit": 1}
         ], "as": "salesDetails"}},
         {"$unwind": {"path": "$salesDetails", "preserveNullAndEmptyArrays": True}},
-        {"$lookup": {"from": "warehouseInventory", "let": {"warehouseId": "$sellerDetails.assignedWarehouseId", "productId": "$items.productId"}, "pipeline": [
+        {"$lookup": {"from": "warehouseInventory", "let": {"warehouseId": "$assignedWarehouseId", "productId": "$items.productId"}, "pipeline": [
             {"$match": {"$expr": {"$and": [{"$eq": ["$warehouseId", "$$warehouseId"]}, {"$eq": ["$productId", "$$productId"]}]}}}
         ], "as": "inventoryDetails"}},
         {"$unwind": {"path": "$inventoryDetails", "preserveNullAndEmptyArrays": True}},
@@ -201,7 +203,7 @@ def review_restock_request(order_id):
             {"$unwind": "$items"}, {"$match": {"$expr": {"$eq": ["$items.productId", "$$productId"]}}}, {"$sort": {"orderDate": -1}},
             {"$project": {"_id": 0, "orderId": "$_id", "orderDate": 1, "requestedQty": "$items.requestedQty", "allocatedQty": "$items.allocatedQty", "unfulfilledQty": "$items.unfulfilledQty", "orderStatus": "$status"}}
         ], "as": "previousFulfillments"}},
-        {"$project": {"_id": 0, "orderId": "$_id", "sellerId": 1, "sellerName": "$sellerDetails.name", "productId": "$items.productId", "productName": "$productDetails.name", "requestedQty": "$items.requestedQty", "unitsSold": {"$ifNull": ["$salesDetails.items.unitsSold", 0]}, "remainingStock": {"$ifNull": ["$salesDetails.items.remainingStock", 0]}, "supplyStatus": {"$ifNull": ["$salesDetails.items.supplyStatus", "No Report"]}, "availableWarehouseStock": {"$subtract": [{"$ifNull": ["$inventoryDetails.quantityTotal", 0]}, {"$ifNull": ["$inventoryDetails.quantityAllocatedForOrders", 0]}]}, "previousFulfillments": 1}}
+        {"$project": {"_id": 0, "orderId": "$_id", "sellerId": 1, "sellerName": "$sellerDetails.name", "productId": "$items.productId", "productName": "$productDetails.name", "requestedQty": "$items.requestedQty", "unitsSold": {"$ifNull": ["$salesDetails.items.unitsSold", 0]}, "remainingStock": {"$ifNull": ["$salesDetails.items.remainingStock", 0]}, "supplyStatus": {"$ifNull": ["$salesDetails.items.supplyStatus", {"$cond": [{"$ne": [{"$ifNull": ["$salesDetails._id", None]}, None]}, "Not classified", "No Report"]}]}, "availableWarehouseStock": {"$subtract": [{"$ifNull": ["$inventoryDetails.quantityTotal", 0]}, {"$ifNull": ["$inventoryDetails.quantityAllocatedForOrders", 0]}]}, "previousFulfillments": 1}}
     ]
     return _list("orders", pipeline)
 
@@ -213,6 +215,11 @@ def submit_restock_order(seller_id, items):
         raise ValueError("Seller not found.")
     if not items:
         raise ValueError("At least one item is required.")
+    ids = [item["productId"] for item in items]
+    if len(set(ids)) != len(ids) or any(type(item["requestedQty"]) is not int or item["requestedQty"] <= 0 for item in items):
+        raise ValueError("Use unique products and positive integer quantities.")
+    if db.products.count_documents({"_id": {"$in": ids}}) != len(ids):
+        raise ValueError("Unknown product.")
     order = {"sellerId": seller_id, "assignedWarehouseId": seller["assignedWarehouseId"], "orderDate": datetime.now(), "status": "pending", "fulfillmentStatus": "unfulfilled", "items": [], "warehouseAllocations": []}
     for item in items:
         order["items"].append({"productId": item["productId"], "requestedQty": int(item["requestedQty"]), "approvedQty": 0, "allocatedQty": 0, "unfulfilledQty": 0})
@@ -224,9 +231,28 @@ def submit_restock_order(seller_id, items):
 def submit_sales_report(seller_id, sales_period, items):
     if not items:
         raise ValueError("At least one item is required.")
+    if not db.sellers.find_one({"_id": seller_id}):
+        raise ValueError("Seller not found.")
+    if sales_period["startDate"] > sales_period["endDate"]:
+        raise ValueError("Invalid reporting period.")
+    ids = [item["productId"] for item in items]
+    if len(set(ids)) != len(ids) or db.products.count_documents({"_id": {"$in": ids}}) != len(ids):
+        raise ValueError("Use unique, existing products.")
+    if any(type(item[k]) is not int or item[k] < 0 for item in items for k in ("unitsSold", "remainingStock")):
+        raise ValueError("Sales quantities must be nonnegative integers.")
+    # Store the classification at submission; AP5 continues to calculate the current status.
+    since = datetime.now() - timedelta(days=30)
+    totals = {}
+    for delivery in db.deliveries.find({"sellerId": seller_id, "status": {"$in": ["received", "adjusted"]}, "receivedAt": {"$gte": since}}):
+        for line in delivery["items"]:
+            pid = line["productId"]
+            totals[pid] = totals.get(pid, 0) + (line.get("receivedQty") or 0)
     report = {"sellerId": seller_id, "salesPeriod": sales_period, "submittedAt": datetime.now(), "items": []}
     for item in items:
-        report["items"].append({"productId": item["productId"], "unitsSold": int(item["unitsSold"]), "remainingStock": int(item["remainingStock"]), **({"supplyStatus": item["supplyStatus"]} if item.get("supplyStatus") else {})})
+        total = totals.get(item["productId"], 0)
+        remaining = item["remainingStock"]
+        supply = "No Deliveries" if total == 0 else "Oversupplied" if remaining >= total * 0.5 else "Undersupplied" if remaining <= total * 0.1 else "Balanced"
+        report["items"].append({"productId": item["productId"], "unitsSold": item["unitsSold"], "remainingStock": remaining, "supplyStatus": supply})
     result = db.salesReports.insert_one(report)
     return db.salesReports.find_one({"_id": result.inserted_id})
 
@@ -234,47 +260,14 @@ def submit_sales_report(seller_id, sales_period, items):
 # 15. Record delivery receipt/discrepancy and update order fulfillment status
 # Delivery update is guarded by a transaction so the delivery and order stay consistent.
 def record_delivery_receipt(delivery_id, product_id, received_qty, discrepancy_reason=None):
-    if received_qty < 0:
-        raise ValueError("received_qty cannot be negative")
-    def operation(session):
-        delivery = db.deliveries.find_one({"_id": delivery_id}, session=session)
-        if not delivery:
-            raise ValueError("Delivery not found.")
-        expected = next((x.get("quantity", 0) for x in delivery.get("items", []) if x.get("productId") == product_id), None)
-        if expected is None:
-            raise ValueError("Product is not part of this delivery.")
-        discrepancy = max(expected - received_qty, 0)
-        set_values = {"status": "received" if discrepancy == 0 else "adjusted", "receivedAt": datetime.now(), "items.$[item].receivedQty": received_qty}
-        if discrepancy:
-            set_values["items.$[item].discrepancy"] = {"quantity": discrepancy, "reason": discrepancy_reason or "Quantity discrepancy recorded"}
-        db.deliveries.update_one({"_id": delivery_id}, {"$set": set_values}, array_filters=[{"item.productId": product_id}], session=session)
-        order_id = delivery["orderId"]
-        # Mark allocation as delivered; the order fulfillment status is recomputed below.
-        warehouse_id = next((x.get("warehouseId") for x in delivery.get("items", []) if x.get("productId") == product_id), None)
-        db.orders.update_one(
-            {"_id": order_id, "warehouseAllocations.productId": product_id, "warehouseAllocations.warehouseId": warehouse_id},
-            {"$set": {"warehouseAllocations.$[allocation].status": "delivered"}},
-            array_filters=[{"allocation.productId": product_id, "allocation.warehouseId": warehouse_id}], session=session)
-        order = db.orders.find_one({"_id": order_id}, session=session)
-        allocations = order.get("warehouseAllocations", [])
-        has_unfulfilled = any(item.get("unfulfilledQty", 0) > 0 for item in order.get("items", []))
-        all_delivered = len(allocations) > 0 and all(allocation.get("status") == "delivered" for allocation in allocations)
-        if all_delivered and not has_unfulfilled:
-            fulfillment_status = "fulfilled"
-        elif any(allocation.get("status") == "delivered" for allocation in allocations):
-            fulfillment_status = "partially fulfilled"
-        else:
-            fulfillment_status = "unfulfilled"
-        db.orders.update_one({"_id": order_id}, {"$set": {"fulfillmentStatus": fulfillment_status}}, session=session)
-        return {"deliveryId": delivery_id, "status": "received" if discrepancy == 0 else "adjusted", "discrepancy": discrepancy, "fulfillmentStatus": fulfillment_status}
-    with client.start_session() as session:
-        return session.with_transaction(operation)
+    """Compatibility wrapper for single-item deliveries; use receive_delivery for multiple items."""
+    return receive_delivery(delivery_id, {product_id: received_qty}, {product_id: discrepancy_reason})
 
 
 # 16. Backorders and resolve one unfulfilled quantity with stock reservation
 def list_unfulfilled_quantities():
     pipeline = [
-        {"$match": {"items.unfulfilledQty": {"$gt": 0}}}, {"$unwind": "$items"},
+        {"$match": {"status": "approved", "items.unfulfilledQty": {"$gt": 0}}}, {"$unwind": "$items"},
         {"$match": {"items.unfulfilledQty": {"$gt": 0}}},
         {"$project": {"_id": 0, "orderId": "$_id", "sellerId": 1, "productId": "$items.productId", "unfulfilledQty": "$items.unfulfilledQty", "fulfillmentStatus": 1}}
     ]
@@ -285,9 +278,38 @@ def resolve_unfulfilled_quantity(order_id, product_id, warehouse_id, quantity):
     return allocate_stock(order_id, product_id, warehouse_id, quantity)
 
 
-def cancel_unfulfilled_quantity(order_id, product_id, reason="Cancelled due to unavailable stock"):
-    result = db.orders.update_one({"_id": order_id, "items.productId": product_id, "items.unfulfilledQty": {"$gt": 0}}, {"$set": {"items.$.unfulfilledQty": 0, "items.$.cancellationReason": reason}})
-    return result.modified_count == 1
+def cancel_unfulfilled_quantity(order_id, product_id, reason="Cancelled due to unavailable stock", release_reserved=False):
+    if not reason.strip():
+        raise ValueError("A cancellation reason is required.")
+    def operation(session):
+        order = db.orders.find_one({"_id": order_id, "status": "approved", "workflowVersion": 1}, session=session)
+        if not order:
+            raise ValueError("Use an order approved through the updated interface.")
+        item = next((i for i in order["items"] if i["productId"] == product_id), None)
+        if not item:
+            raise ValueError("Product not found in order.")
+        pending = item["unfulfilledQty"]
+        released = 0
+        for a in order["warehouseAllocations"]:
+            if not release_reserved or a["productId"] != product_id or a["status"] != "allocated":
+                continue
+            qty = a["quantity"]
+            result = db.warehouseInventory.update_one(
+                {"productId": product_id, "warehouseId": a["warehouseId"], "quantityAllocatedForOrders": {"$gte": qty}},
+                {"$inc": {"quantityAllocatedForOrders": -qty}, "$set": {"updatedAt": datetime.now()}}, session=session)
+            if result.modified_count != 1:
+                raise ValueError("Reservation mismatch; cancellation aborted.")
+            a["status"] = "cancelled"
+            released += qty
+        if pending + released <= 0:
+            raise ValueError("No cancellable quantity.")
+        item["unfulfilledQty"] = 0
+        item["allocatedQty"] -= released
+        item["cancelledQty"] = item.get("cancelledQty", 0) + pending + released
+        item["cancellationReason"] = reason
+        db.orders.update_one({"_id": order_id}, {"$set": {"items": order["items"], "warehouseAllocations": order["warehouseAllocations"]}}, session=session)
+        return True
+    return _transaction(operation)
 
 
 # 17. Warehouse stock summary
@@ -306,10 +328,139 @@ def monitor_delayed_deliveries(now=None):
     if now is None:
         now = datetime.now()
     pipeline = [
-        {"$match": {"scheduledDate": {"$lt": now}, "status": {"$nin": ["delivered", "received", "adjusted"]}}},
+        {"$match": {"scheduledDate": {"$type": "date", "$lt": now}, "$or": [{"status": {"$in": ["scheduled", "in transit"]}}, {"status": {"$in": ["received", "adjusted", "rejected", "delivered"]}, "receivedAt": {"$type": "date"}, "$expr": {"$gt": ["$receivedAt", "$scheduledDate"]}}]}},
         {"$lookup": {"from": "orders", "localField": "orderId", "foreignField": "_id", "as": "orderDetails"}}, {"$unwind": "$orderDetails"},
         {"$lookup": {"from": "sellers", "localField": "sellerId", "foreignField": "_id", "as": "sellerDetails"}}, {"$unwind": "$sellerDetails"},
-        {"$project": {"_id": 0, "deliveryId": "$_id", "orderId": 1, "sellerId": 1, "sellerName": "$sellerDetails.name", "scheduledDate": 1, "shippedAt": 1, "status": 1, "items": 1}},
+        {"$project": {"_id": 0, "deliveryId": "$_id", "orderId": 1, "sellerId": 1, "sellerName": "$sellerDetails.name", "scheduledDate": 1, "shippedAt": 1, "receivedAt": 1, "status": 1, "items": 1}},
         {"$sort": {"scheduledDate": 1}}
     ]
     return _list("deliveries", pipeline)
+
+
+# Workflow: approval, scheduling, dispatch, and whole-delivery receipt.
+
+
+def approve_restock_order(order_id, approved_quantities, note="", reject=False):
+    order = db.orders.find_one({"_id": order_id, "status": "pending"})
+    if not order:
+        raise ValueError("Pending order not found.")
+    if order.get("warehouseAllocations") or any(i.get("allocatedQty", 0) for i in order["items"]):
+        raise ValueError("Pending order already has allocations; reconcile first.")
+    if not reject and set(approved_quantities) != {i["productId"] for i in order["items"]}:
+        raise ValueError("Enter an approved quantity for every product.")
+    items = []
+    for original in order["items"]:
+        qty = 0 if reject else approved_quantities[original["productId"]]
+        if type(qty) is not int or not 0 <= qty <= original["requestedQty"]:
+            raise ValueError("Approved quantity must be within the requested quantity.")
+        items.append({**original, "approvedQty": qty, "allocatedQty": 0, "unfulfilledQty": qty})
+    approved = not reject and any(i["approvedQty"] for i in items)
+    changes = {"items": items, "status": "approved" if approved else "rejected", "fulfillmentStatus": "unfulfilled", "reviewNote": note, "workflowVersion": 1}
+    if approved:
+        changes["approvedAt"] = datetime.now()
+    if db.orders.update_one({"_id": order_id, "status": "pending"}, {"$set": changes}).modified_count != 1:
+        raise ValueError("Order was already reviewed. Refresh and retry.")
+    return True
+
+
+def _transaction(operation):
+    with client.start_session() as session:
+        return session.with_transaction(operation)
+
+
+def _set_allocation_state(order, delivery, old, new, session):
+    """Match new allocation IDs; legacy seed allocations are matched by product/warehouse/qty."""
+    allocations = order["warehouseAllocations"]
+    used = set()
+    for item in delivery["items"]:
+        ids = item.get("allocationIds")
+        matches = [index for index, a in enumerate(allocations) if index not in used and a["status"] == old and a["productId"] == item["productId"] and a["warehouseId"] == item["warehouseId"] and (a.get("allocationId") in ids if ids else a["quantity"] == item["quantity"])]
+        if not matches or (not ids and len(matches) != 1) or (ids and len(matches) != len(ids)) or sum(allocations[i]["quantity"] for i in matches) != item["quantity"]:
+            raise ValueError("Delivery allocation does not match order; reconcile existing records first.")
+        for index in matches:
+            allocations[index]["status"] = new
+            used.add(index)
+    return allocations
+
+
+def schedule_delivery(order_id, warehouse_id, scheduled_date):
+    def operation(session):
+        order = db.orders.find_one({"_id": order_id, "status": "approved", "workflowVersion": 1}, session=session)
+        if not order:
+            raise ValueError("Approved order not found.")
+        if db.deliveries.find_one({"orderId": order_id, "items.warehouseId": warehouse_id, "status": {"$in": ["scheduled", "in transit"]}}, session=session):
+            raise ValueError("Complete the existing delivery for this warehouse first.")
+        allocations = order["warehouseAllocations"]
+        grouped = {}
+        for a in allocations:
+            if a["warehouseId"] == warehouse_id and a["status"] == "allocated":
+                a.setdefault("allocationId", uuid4().hex)
+                entry = grouped.setdefault(a["productId"], {"productId": a["productId"], "warehouseId": warehouse_id, "quantity": 0, "allocationIds": []})
+                entry["quantity"] += a["quantity"]
+                entry["allocationIds"].append(a["allocationId"])
+                a["status"] = "scheduled"
+        if not grouped:
+            raise ValueError("No unscheduled allocations at this warehouse.")
+        db.orders.update_one({"_id": order_id}, {"$set": {"warehouseAllocations": allocations}}, session=session)
+        delivery = {"orderId": order_id, "sellerId": order["sellerId"], "status": "scheduled", "scheduledDate": scheduled_date, "shippedAt": None, "receivedAt": None, "items": list(grouped.values())}
+        return db.deliveries.insert_one(delivery, session=session).inserted_id
+    return _transaction(operation)
+
+
+def dispatch_delivery(delivery_id):
+    def operation(session):
+        delivery = db.deliveries.find_one({"_id": delivery_id, "status": "scheduled"}, session=session)
+        if not delivery:
+            raise ValueError("Only scheduled deliveries can be dispatched.")
+        order = db.orders.find_one({"_id": delivery["orderId"]}, session=session)
+        if not order or order.get("workflowVersion") != 1 or not all(i.get("allocationIds") for i in delivery["items"]):
+            raise ValueError("Historical delivery requires reconciliation before updates.")
+        allocations = _set_allocation_state(order, delivery, "scheduled", "in transit", session)
+        for item in delivery["items"]:
+            qty = item["quantity"]
+            result = db.warehouseInventory.update_one({"productId": item["productId"], "warehouseId": item["warehouseId"], "quantityTotal": {"$gte": qty}, "quantityAllocatedForOrders": {"$gte": qty}}, {"$inc": {"quantityTotal": -qty, "quantityAllocatedForOrders": -qty}, "$set": {"updatedAt": datetime.now()}}, session=session)
+            if result.modified_count != 1:
+                raise ValueError("Insufficient reserved stock; nothing dispatched.")
+        db.orders.update_one({"_id": order["_id"]}, {"$set": {"warehouseAllocations": allocations}}, session=session)
+        db.deliveries.update_one({"_id": delivery_id, "status": "scheduled"}, {"$set": {"status": "in transit", "shippedAt": datetime.now()}}, session=session)
+        return True
+    return _transaction(operation)
+
+
+def receive_delivery(delivery_id, received_quantities, reasons=None):
+    reasons = reasons or {}
+    def operation(session):
+        delivery = db.deliveries.find_one({"_id": delivery_id, "status": "in transit"}, session=session)
+        if not delivery:
+            raise ValueError("Only in-transit deliveries can be received.")
+        order = db.orders.find_one({"_id": delivery["orderId"]}, session=session)
+        if not order or order.get("workflowVersion") != 1 or not all(i.get("allocationIds") for i in delivery["items"]):
+            raise ValueError("Historical delivery requires reconciliation before updates.")
+        if set(received_quantities) != {i["productId"] for i in delivery["items"]}:
+            raise ValueError("Enter receipt quantities for all items together.")
+        allocations = _set_allocation_state(order, delivery, "in transit", "delivered", session)
+        adjusted = False
+        for item in delivery["items"]:
+            pid = item["productId"]
+            qty = received_quantities[pid]
+            if type(qty) is not int or not 0 <= qty <= item["quantity"]:
+                raise ValueError("Received quantity must be between zero and shipped quantity.")
+            item["receivedQty"] = qty
+            if qty < item["quantity"]:
+                reason = (reasons.get(pid) or "").strip()
+                if not reason:
+                    raise ValueError("Enter a reason for every shortage.")
+                item["discrepancy"] = {"quantity": item["quantity"] - qty, "reason": reason}
+                adjusted = True
+        status = "rejected" if not any(received_quantities.values()) else "adjusted" if adjusted else "received"
+        db.deliveries.update_one({"_id": delivery_id}, {"$set": {"status": status, "receivedAt": datetime.now(), "items": delivery["items"], "reconciliationStatus": "open" if adjusted else "not required"}}, session=session)
+        received = {}
+        for doc in db.deliveries.find({"orderId": order["_id"], "status": {"$in": ["received", "adjusted"]}}, session=session):
+            for item in doc["items"]:
+                pid = item["productId"]
+                received[pid] = received.get(pid, 0) + item.get("receivedQty", 0)
+        full = all(received.get(i["productId"], 0) >= i["approvedQty"] for i in order["items"])
+        fulfillment = "fulfilled" if full else "partially fulfilled" if any(received.values()) else "unfulfilled"
+        db.orders.update_one({"_id": order["_id"]}, {"$set": {"warehouseAllocations": allocations, "fulfillmentStatus": fulfillment}}, session=session)
+        return {"status": status, "fulfillmentStatus": fulfillment}
+    return _transaction(operation)
